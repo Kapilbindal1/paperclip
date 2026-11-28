@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
+import { buildLocalAdapterTestProbeEnv, parseTrustedWrapperCommands, resolveTrustedWrapperCommand, TRUSTED_WRAPPER_COMMANDS_ENV } from "./probe-env.js";
 
 const tempDirs: string[] = [];
 
@@ -137,6 +137,31 @@ describe("buildLocalAdapterTestProbeEnv", () => {
     });
     for (const key of Object.keys(built.env)) {
       expect(key.toUpperCase()).not.toContain("PROXY");
+    }
+  });
+});
+
+describe("trusted wrapper commands", () => {
+  it("is empty when the setting is absent or blank", () => {
+    expect(parseTrustedWrapperCommands(undefined)).toEqual({ commands: [], rejected: [] });
+    expect(parseTrustedWrapperCommands("")).toEqual({ commands: [], rejected: [] });
+    expect(resolveTrustedWrapperCommand("/opt/x/bin/claude", {})).toBeNull();
+  });
+
+  it("keeps absolute entries and rejects relative ones", () => {
+    const raw = ["/opt/a/bin/claude", "bin/claude", " ", "./wrap", "/opt/b/wrap"].join(path.delimiter);
+    expect(parseTrustedWrapperCommands(raw)).toEqual({
+      commands: ["/opt/a/bin/claude", "/opt/b/wrap"],
+      rejected: ["bin/claude", "./wrap"],
+    });
+    expect(resolveTrustedWrapperCommand("bin/claude", { [TRUSTED_WRAPPER_COMMANDS_ENV]: raw })).toBeNull();
+  });
+
+  it("matches the full configured string only", () => {
+    const env = { [TRUSTED_WRAPPER_COMMANDS_ENV]: "/opt/a/bin/claude" };
+    expect(resolveTrustedWrapperCommand("/opt/a/bin/claude", env)).toBe("/opt/a/bin/claude");
+    for (const other of ["/opt/a/bin/claude/", "/opt/a/bin//claude", "/elsewhere/claude", "claude", "/opt/a/bin/claude2"]) {
+      expect(resolveTrustedWrapperCommand(other, env)).toBeNull();
     }
   });
 });

@@ -43,7 +43,7 @@ import {
   buildClaudeLoginRequiredHint,
   logSandboxProbeDiagnostic,
 } from "./probe-diagnostics.js";
-import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
+import { buildLocalAdapterTestProbeEnv, parseTrustedWrapperCommands, resolveTrustedWrapperCommand, TRUSTED_WRAPPER_COMMANDS_ENV } from "./probe-env.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -135,6 +135,28 @@ export async function testEnvironment(
   const localProbe = targetIsRemote
     ? null
     : await buildLocalAdapterTestProbeEnv({ callerEnv: env, trustedEnv: process.env });
+  // A deployment may list wrapper commands (for example a launcher that runs the agent as
+  // another OS user). A listed configured command is probed itself, with the same
+  // deny-by-default env; any other custom command keeps the trusted-claude rule above.
+  const trustedWrapperCommand = targetIsRemote ? null : resolveTrustedWrapperCommand(command, process.env);
+  if (!targetIsRemote) {
+    const { rejected } = parseTrustedWrapperCommands(process.env[TRUSTED_WRAPPER_COMMANDS_ENV]);
+    if (rejected.length) {
+      checks.push({
+        code: "claude_trusted_wrapper_rejected",
+        level: "warn",
+        message: `${TRUSTED_WRAPPER_COMMANDS_ENV} has ${rejected.length} relative entr${rejected.length === 1 ? "y" : "ies"}; only absolute paths are trusted.`,
+      });
+    }
+    if (trustedWrapperCommand) {
+      checks.push({
+        code: "claude_trusted_wrapper_probe",
+        level: "info",
+        message: "Probing the configured command, which the deployment lists as a trusted wrapper.",
+        detail: trustedWrapperCommand,
+      });
+    }
+  }
   let cleanupManagedProbe: (() => Promise<void>) | undefined;
   try {
     checks.push(
@@ -254,12 +276,12 @@ export async function testEnvironment(
     let configuredModelIsCompatible = true;
     const configuredModel = resolveClaudeModel(config.model, considerHostEnv ? { ...process.env, ...env } : env);
     const minimumCliVersion =
-      claudeCommandLooksLike(command, "claude") &&
+      (claudeCommandLooksLike(command, "claude") || trustedWrapperCommand !== null) &&
       (!hasBedrock || isBedrockModelId(configuredModel))
       ? minimumClaudeCliVersionForModel(configuredModel)
       : null;
-    const versionProbeCommand = localProbe?.command ?? (targetIsRemote ? command : null);
-    const versionProbeMatchesRuntime = targetIsRemote || localExecutablesMatch(
+    const versionProbeCommand = trustedWrapperCommand ?? localProbe?.command ?? (targetIsRemote ? command : null);
+    const versionProbeMatchesRuntime = targetIsRemote || trustedWrapperCommand !== null || localExecutablesMatch(
       localProbe?.command ?? null,
       localRuntimeCommand,
     );
@@ -313,7 +335,7 @@ export async function testEnvironment(
     }
 
     if (canRunProbe && configuredModelIsCompatible) {
-      if (!claudeCommandLooksLike(command, "claude")) {
+      if (!trustedWrapperCommand && !claudeCommandLooksLike(command, "claude")) {
         checks.push({
           code: "claude_hello_probe_skipped_custom_command",
           level: "info",
@@ -321,7 +343,7 @@ export async function testEnvironment(
           detail: command,
           hint: "Use the `claude` CLI command to run the automatic login and installation probe.",
         });
-      } else if (localProbe && !localProbe.command) {
+      } else if (localProbe && !localProbe.command && !trustedWrapperCommand) {
         // The trusted server PATH holds no `claude`, so the local probe cannot
         // run. Report a warn, never a silent pass.
         checks.push({
@@ -393,7 +415,7 @@ export async function testEnvironment(
         // A local probe uses the trusted resolved executable and the
         // deny-by-default child env. A remote probe uses the caller command and
         // env, because the remote transport owns its own env sanitization.
-        const probeCommand = localProbe?.command ?? command;
+        const probeCommand = trustedWrapperCommand ?? localProbe?.command ?? command;
         const probeEnv = localProbe ? localProbe.env : env;
         const probe = await runAdapterExecutionTargetProcess(
           runId,

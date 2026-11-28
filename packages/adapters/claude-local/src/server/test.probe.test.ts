@@ -693,3 +693,92 @@ describe("claude CLI local hello probe hardening", () => {
     expect(targetCheck?.message).toContain("Paperclip host");
   });
 });
+
+describe("claude CLI trusted wrapper probe", () => {
+  const ENV_KEY = "PAPERCLIP_CLAUDE_TRUSTED_WRAPPER_COMMANDS";
+  const successStdout = [
+    initLine,
+    '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"abc"}',
+  ].join("\n");
+  let tempDir: string | null = null;
+  let wrapperPath = "";
+  let trustedClaudePath = "";
+  let saved: Record<string, string | undefined> = {};
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-cli-wrapper-"));
+    trustedClaudePath = path.join(tempDir, "claude");
+    wrapperPath = path.join(tempDir, "run-slots-claude-shim");
+    for (const p of [trustedClaudePath, wrapperPath]) {
+      await writeFile(p, "#!/bin/sh\nexit 0\n");
+      await chmod(p, 0o755);
+    }
+    saved = { PATH: process.env.PATH, [ENV_KEY]: process.env[ENV_KEY], CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY };
+    process.env.PATH = tempDir;
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    delete process.env.ANTHROPIC_API_KEY;
+    resolveAdapterExecutionTargetCwd.mockReturnValue("/home/daytona/paperclip-workspace");
+    runAdapterExecutionTargetProcess.mockClear();
+    runAdapterExecutionTargetProcess.mockImplementation(async (...a: unknown[]) => {
+      const args = a[3] as string[];
+      const stdout = args.includes("--version") ? "2.1.332 (Claude Code)\n" : successStdout;
+      return { exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: 1, startedAt: new Date().toISOString() };
+    });
+  });
+
+  afterEach(async () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    tempDir = null;
+  });
+
+  const run = (command: string) => testEnvironment({
+    companyId: "company-1",
+    adapterType: "claude_local",
+    config: { engine: "cli", command, model: "claude-opus-5-5", env: { CLAUDE_CODE_OAUTH_TOKEN: "team-token", PATH: "/hostile/bin" } },
+    executionTarget: null,
+    environmentName: null,
+  });
+
+  it("a listed wrapper is probed itself, for the version and the hello probe, with the deny-by-default env", async () => {
+    process.env[ENV_KEY] = wrapperPath;
+    const result = await run(wrapperPath);
+    const calls = runAdapterExecutionTargetProcess.mock.calls as unknown as unknown[][];
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    for (const call of calls) {
+      expect(call[2]).toBe(wrapperPath);
+      const env = (call[4] as { env: Record<string, string> }).env;
+      expect(env.PATH).toBeUndefined();
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("team-token");
+    }
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_trusted_wrapper_probe", level: "info" }));
+    expect(result.checks.some((c) => c.code === "claude_cli_version_probe_mismatch")).toBe(false);
+    expect(result.checks.some((c) => /hello_probe_passed$/.test(c.code))).toBe(true);
+  });
+
+  it("an unlisted custom command keeps today's rule: the wrapper itself is never spawned", async () => {
+    delete process.env[ENV_KEY];
+    const result = await run(wrapperPath);
+    for (const call of runAdapterExecutionTargetProcess.mock.calls as unknown as unknown[][]) expect(call[2]).not.toBe(wrapperPath);
+    expect(result.checks.some((c) => c.code === "claude_trusted_wrapper_probe")).toBe(false);
+  });
+
+  it("a near match (trailing slash, other path, base name only) is not trusted", async () => {
+    for (const listed of [`${wrapperPath}/`, path.join(os.tmpdir(), "other", "run-slots-claude-shim"), "run-slots-claude-shim"]) {
+      process.env[ENV_KEY] = listed;
+      runAdapterExecutionTargetProcess.mockClear();
+      await run(wrapperPath);
+      for (const call of runAdapterExecutionTargetProcess.mock.calls as unknown as unknown[][]) expect(call[2]).not.toBe(wrapperPath);
+    }
+  });
+
+  it("a relative entry is reported and never trusted", async () => {
+    process.env[ENV_KEY] = "run-slots-claude-shim";
+    const result = await run(wrapperPath);
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_trusted_wrapper_rejected", level: "warn" }));
+    expect(result.checks.some((c) => c.code === "claude_trusted_wrapper_probe")).toBe(false);
+  });
+});

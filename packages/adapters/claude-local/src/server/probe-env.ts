@@ -185,3 +185,39 @@ export async function buildLocalAdapterTestProbeEnv(input: {
 
   return { command, env };
 }
+
+/**
+ * Deployment-owned list of wrapper commands the Claude startup probe may run instead of the
+ * trusted `claude` on the server PATH. Core ships no entry: the value comes only from the
+ * server's environment, set by the deployment. Entries are absolute paths separated by the
+ * platform path delimiter; a relative entry is rejected and never trusted.
+ */
+export const TRUSTED_WRAPPER_COMMANDS_ENV = "PAPERCLIP_CLAUDE_TRUSTED_WRAPPER_COMMANDS";
+
+export function parseTrustedWrapperCommands(raw: string | undefined | null): {
+  commands: string[];
+  rejected: string[];
+} {
+  const commands: string[] = [];
+  const rejected: string[] = [];
+  for (const part of String(raw ?? "").split(path.delimiter)) {
+    const entry = part.trim();
+    if (!entry) continue;
+    if (path.isAbsolute(entry)) commands.push(entry);
+    else rejected.push(entry);
+  }
+  return { commands, rejected };
+}
+
+/**
+ * The configured command when it is listed, else null. The match is on the full configured
+ * string only: no glob, no symlink or PATH resolution, never the base name, so what is listed
+ * is exactly what runs.
+ */
+export function resolveTrustedWrapperCommand(
+  command: string,
+  trustedEnv: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const { commands } = parseTrustedWrapperCommands(trustedEnv[TRUSTED_WRAPPER_COMMANDS_ENV]);
+  return commands.includes(command) ? command : null;
+}

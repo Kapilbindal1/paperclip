@@ -54,6 +54,18 @@ An old result cannot complete a newer operation.
 Deletion requires completed termination or a rejected hire.
 The existing restrictions for built-in agents and accounting still apply.
 
+For a local `claude_local` agent, verification runs the Claude version check and hello
+probe on the host, as the server's user, with the trusted `claude` on the server `PATH` and a
+deny-by-default environment; a custom `command` is not executed and its probe is skipped. A
+deployment that launches agents through its own wrapper (for example one that runs the agent as
+another OS user) may list that wrapper's absolute path in the server environment variable
+`PAPERCLIP_CLAUDE_TRUSTED_WRAPPER_COMMANDS` (entries separated by the platform path delimiter;
+relative entries are rejected with a `claude_trusted_wrapper_rejected` warning). When an agent's
+configured `command` equals a listed entry exactly, both probes run that command with the same
+deny-by-default environment, and the result carries a `claude_trusted_wrapper_probe` check. The
+match is on the full string: no glob, symlink or `PATH` resolution, and never the base name.
+Core lists nothing by default.
+
 Messages accepted during setup remain queued until verification completes.
 After the worker commits `ready`, its driver immediately asks the scheduler to
 dispatch that agent's saved work. The scheduler rechecks company scope,
