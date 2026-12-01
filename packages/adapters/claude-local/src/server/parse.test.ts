@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   claudeModelUsageTotals,
   parseClaudeStreamJson,
@@ -579,5 +579,111 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.usage).toEqual({ inputTokens: 35, cachedInputTokens: 40, outputTokens: 9 });
     expect(parsed.usageBasis).toBe("per_run");
     expect(parsed.costUsd).toBeNull();
+  });
+});
+
+// AGE-448: Claude's usage-limit refusals with a multi-word limit name ("5-hour",
+// "org's monthly spend") fell through to the transient-retry path. Clocks are
+// pinned with fake timers because Claude's reset times carry no date.
+describe("Claude usage-limit refusals (AGE-448)", () => {
+  const LIVE_5_HOUR = "You've hit your 5-hour limit · resets 1:10am (Asia/Calcutta)";
+  const LIVE_SPEND =
+    "You've hit your org's monthly spend limit · run /usage-credits to ask your admin for a higher limit · your 5-hour limit resets 3:40am (Asia/Calcutta)";
+  // 2026-12-01 17:30 in Asia/Calcutta (UTC+05:30): both reset clocks have already passed today.
+  const AFTER_RESET_CLOCKS = new Date("2026-12-01T12:00:00.000Z");
+  // 2026-12-01 00:30 in Asia/Calcutta: both reset clocks are still ahead today.
+  const BEFORE_RESET_CLOCKS = new Date("2026-11-30T19:00:00.000Z");
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  describe("must fail before the fix, then pass", () => {
+    it("classifies the live 5-hour message as provider quota, not transient", () => {
+      expect(isClaudeProviderQuotaError({ errorMessage: LIVE_5_HOUR })).toBe(true);
+      expect(isClaudeTransientUpstreamError({ errorMessage: LIVE_5_HOUR })).toBe(false);
+    });
+
+    it("reads the live 5-hour reset as 1:10am Asia/Calcutta, tomorrow once passed", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(AFTER_RESET_CLOCKS);
+      expect(extractClaudeRetryNotBefore({ errorMessage: LIVE_5_HOUR })?.toISOString()).toBe(
+        "2026-12-01T19:40:00.000Z",
+      );
+      vi.setSystemTime(BEFORE_RESET_CLOCKS);
+      expect(extractClaudeRetryNotBefore({ errorMessage: LIVE_5_HOUR })?.toISOString()).toBe(
+        "2026-11-30T19:40:00.000Z",
+      );
+    });
+
+    it("classifies the live spend-limit message as provider quota, not transient", () => {
+      expect(isClaudeProviderQuotaError({ errorMessage: LIVE_SPEND })).toBe(true);
+      expect(isClaudeTransientUpstreamError({ errorMessage: LIVE_SPEND })).toBe(false);
+    });
+
+    it("reads the spend-limit message's 5-hour reset as 3:40am Asia/Calcutta, tomorrow once passed", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(AFTER_RESET_CLOCKS);
+      expect(extractClaudeRetryNotBefore({ errorMessage: LIVE_SPEND })?.toISOString()).toBe(
+        "2026-12-01T22:10:00.000Z",
+      );
+      vi.setSystemTime(BEFORE_RESET_CLOCKS);
+      expect(extractClaudeRetryNotBefore({ errorMessage: LIVE_SPEND })?.toISOString()).toBe(
+        "2026-11-30T22:10:00.000Z",
+      );
+    });
+
+    it("classifies the 24-hour variant as provider quota", () => {
+      expect(isClaudeProviderQuotaError({ errorMessage: "You've hit your 24-hour limit" })).toBe(true);
+    });
+
+    it("classifies the spend-limit message without a reset as provider quota with no reset time", () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(AFTER_RESET_CLOCKS);
+      const errorMessage = "You've hit your org's monthly spend limit";
+      expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+      expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+      expect(extractClaudeRetryNotBefore({ errorMessage })).toBeNull();
+    });
+  });
+
+  describe("passes before and after the fix", () => {
+    it("classifies the weekly variant as provider quota", () => {
+      expect(isClaudeProviderQuotaError({ errorMessage: "You've hit your weekly limit" })).toBe(true);
+    });
+
+    it("classifies the curly-apostrophe monthly variant as provider quota", () => {
+      expect(isClaudeProviderQuotaError({ errorMessage: "You’ve hit your monthly limit" })).toBe(true);
+    });
+
+    it("classifies an upper-case one-word variant as provider quota", () => {
+      expect(isClaudeProviderQuotaError({ errorMessage: "YOU'VE HIT YOUR WEEKLY LIMIT" })).toBe(true);
+    });
+  });
+
+  describe("regression guards (pass before and after the fix)", () => {
+    it("keeps an HTTP 429 rate_limit_error transient", () => {
+      const errorMessage =
+        'API Error: 429 {"type":"rate_limit_error","message":"This request would exceed the rate limit for your organization"}';
+      expect(isClaudeProviderQuotaError({ errorMessage })).toBe(false);
+      expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(true);
+    });
+
+    it("keeps a 529 overloaded_error transient", () => {
+      const errorMessage = 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}';
+      expect(isClaudeProviderQuotaError({ errorMessage })).toBe(false);
+      expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(true);
+    });
+
+    it("keeps a login-required message on the login path even though it matches the quota wording", () => {
+      // Synthetic: no real Claude login text starting "You've hit your ... limit" was found (source-facts (g)).
+      const loginText = "You've hit your limit · Please run /login";
+      // The quota wording alone would accept it, so this guard fails if quota were checked before auth.
+      expect(isClaudeProviderQuotaError({ errorMessage: loginText })).toBe(true);
+      const parsed = { is_error: true, result: `${loginText}\nInvalid API key · Please run /login` };
+      expect(detectClaudeLoginRequired({ parsed, stdout: "", stderr: "" }).requiresLogin).toBe(true);
+      expect(isClaudeProviderQuotaError({ parsed, errorMessage: loginText })).toBe(false);
+      expect(isClaudeTransientUpstreamError({ parsed, errorMessage: loginText })).toBe(false);
+    });
   });
 });
