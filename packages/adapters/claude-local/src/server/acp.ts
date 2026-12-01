@@ -56,7 +56,7 @@ import {
 } from "./probe-diagnostics.js";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
-import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, parseClaudeStreamJson } from "./parse.js";
+import { describeClaudeUsageLimitFailure, detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, parseClaudeStreamJson } from "./parse.js";
 import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import {
@@ -430,6 +430,19 @@ export function mapClaudeAcpAuthErrorCode(
 }
 
 /**
+ * Give an ACP usage-limit refusal the same owner-facing text as the CLI lane:
+ * "usage limit" and the reset time, or "no reset time given", followed by the
+ * engine's own message (which carries Claude's wording).
+ */
+export function describeClaudeAcpUsageLimit(result: AdapterExecutionResult): AdapterExecutionResult {
+  if (result.errorCode !== "provider_quota") return result;
+  return {
+    ...result,
+    errorMessage: describeClaudeUsageLimitFailure(result.errorMessage, result.retryNotBefore),
+  };
+}
+
+/**
  * Mirror the CLI lane's minimum-version check (`execute.ts`) for the Claude
  * Code bundled with the local ACP bridge. Without it an unsupported model
  * fails only as a generic terminal service failure. A remote target, a custom
@@ -489,7 +502,7 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
     const versionFailure = await bundledClaudeCodeVersionFailure(ctx, config, target);
     if (versionFailure) return versionFailure;
     const result = await currentExecutor({ ...ctx, config });
-    return mapClaudeAcpAuthErrorCode(result);
+    return describeClaudeAcpUsageLimit(mapClaudeAcpAuthErrorCode(result));
   };
 }
 

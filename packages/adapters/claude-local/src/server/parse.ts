@@ -561,6 +561,25 @@ export function extractClaudeRetryNotBefore(
   return parseClaudeResetClockTime(clause[1] ?? "", now, clause[2]);
 }
 
+/**
+ * The owner-facing error text for a run Claude refused on a usage limit: says
+ * it is a usage limit and when Paperclip retries (Claude's stated reset time,
+ * or "no reset time given"), then keeps Claude's own message, which recovery
+ * may still read a reset clock from. The prefix never puts "reset" or "try
+ * again at" before a clock, so recovery's reset reader only sees Claude's.
+ */
+export function describeClaudeUsageLimitFailure(
+  claudeMessage: string | null | undefined,
+  retryNotBefore: Date | string | null | undefined,
+): string {
+  const retryAt = retryNotBefore instanceof Date ? retryNotBefore.toISOString() : retryNotBefore || null;
+  const lead = retryAt
+    ? `Claude usage limit reached. Paperclip waits until ${retryAt} (Claude's stated reset time) before retrying.`
+    : "Claude usage limit reached; no reset time given. Paperclip waits its default recovery backoff before retrying.";
+  const original = claudeMessage?.trim();
+  return original ? `${lead}\nClaude said: ${original}` : lead;
+}
+
 export function isClaudeTransientUpstreamError(input: {
   parsed?: Record<string, unknown> | null;
   stdout?: string | null;

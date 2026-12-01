@@ -72,6 +72,7 @@ import {
   claudeModelReceipts,
   parseClaudeStreamJson, createClaudeStreamParser,
   describeClaudeFailure,
+  describeClaudeUsageLimitFailure,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
   isClaudeMaxTurnsResult,
@@ -1130,7 +1131,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
           costUsd: parsedStream.costUsd,
-          errorMessage: fallbackErrorMessage,
+          errorMessage: providerQuota
+            ? describeClaudeUsageLimitFailure(fallbackErrorMessage, transientRetryNotBefore)
+            : fallbackErrorMessage,
           errorCode,
           errorFamily,
           retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
@@ -1303,7 +1306,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         signal: proc.signal,
         timedOut: false,
         usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
-        errorMessage,
+        errorMessage: resolvedErrorCode === "provider_quota"
+          ? describeClaudeUsageLimitFailure(errorMessage, transientRetryNotBefore)
+          : errorMessage,
         errorCode: resolvedErrorCode,
         errorFamily,
         retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,

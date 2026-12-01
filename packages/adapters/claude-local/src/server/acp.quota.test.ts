@@ -132,7 +132,7 @@ it.each([
   );
   expect(result).toMatchObject({
     exitCode: 1,
-    errorMessage: `ACP agent reported a terminal limit failure.\n${title}`,
+    errorMessage: `Claude usage limit reached; no reset time given. Paperclip waits its default recovery backoff before retrying.\nClaude said: ACP agent reported a terminal limit failure.\n${title}`,
     errorCode: "provider_quota",
     errorFamily: "provider_quota",
     resultJson: { errorFamily: "provider_quota" },
@@ -142,6 +142,39 @@ it.each([
   expect(result.resultJson?.terminalSessionFailure).toMatchObject({ category: "limit", title });
   expect(result.summary).not.toContain(title);
   expect(logs).toContain(title);
+});
+
+// AGE-448: the live multi-word usage-limit refusals reach the ACP lane as typed
+// "limit" failures. now is 2026-07-16 01:30 in Asia/Calcutta.
+it("waits for the live 5-hour usage-limit reset on the ACP lane, tomorrow once passed (AGE-448)", async () => {
+  const title = "You've hit your 5-hour limit · resets 1:10am (Asia/Calcutta)";
+  const { result } = await executeFailure(title);
+  expect(result).toMatchObject({
+    errorCode: "provider_quota",
+    errorFamily: "provider_quota",
+    retryNotBefore: "2026-07-16T19:40:00.000Z",
+  });
+  expect(result.errorMessage).toContain("Claude usage limit reached. Paperclip waits until 2026-07-16T19:40:00.000Z");
+  expect(result.errorMessage).toContain(title);
+});
+
+it("waits for the 5-hour reset inside the live spend-limit refusal on the ACP lane (AGE-448)", async () => {
+  const title =
+    "You've hit your org's monthly spend limit · run /usage-credits to ask your admin for a higher limit · your 5-hour limit resets 3:40am (Asia/Calcutta)";
+  const { result } = await executeFailure(title);
+  expect(result).toMatchObject({
+    errorCode: "provider_quota",
+    errorFamily: "provider_quota",
+    retryNotBefore: "2026-07-15T22:10:00.000Z",
+  });
+  expect(result.errorMessage).toContain(title);
+});
+
+it("says no reset time was given for a usage-limit refusal without one on the ACP lane (AGE-448)", async () => {
+  const { result } = await executeFailure("You've hit your org's monthly spend limit");
+  expect(result).toMatchObject({ errorCode: "provider_quota", errorFamily: "provider_quota" });
+  expect(result.retryNotBefore).toBeUndefined();
+  expect(result.errorMessage).toContain("Claude usage limit reached; no reset time given");
 });
 
 it.each([
