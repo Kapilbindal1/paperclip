@@ -1676,6 +1676,77 @@ describe("claude execute", () => {
     }
   });
 
+  // AGE-448: Claude's live usage-limit refusals carry a rate_limit_error entry,
+  // which the transient pattern matches; they must still classify as quota.
+  async function executeClaudeUsageLimitRefusal(resultText: string, now: Date) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-execute-usage-limit-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "claude");
+    await fs.mkdir(workspace, { recursive: true });
+    await writeFailingClaudeCommand(commandPath, {
+      resultEvent: {
+        type: "result",
+        subtype: "error",
+        session_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        is_error: true,
+        result: resultText,
+        errors: [{ type: "rate_limit_error", message: resultText }],
+      },
+    });
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    try {
+      return await execute({
+        runId: "run-claude-usage-limit",
+        agent: {
+          id: "agent-1",
+          companyId: "company-1",
+          name: "Claude Coder",
+          adapterType: "claude_local",
+          adapterConfig: { engine: "cli" },
+        },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { engine: "cli", command: commandPath, cwd: workspace, promptTemplate: "Follow the paperclip heartbeat." },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+    } finally {
+      vi.useRealTimers();
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("classifies the live 5-hour usage-limit refusal as provider quota with its reset time (AGE-448)", async () => {
+    const result = await executeClaudeUsageLimitRefusal(
+      "You've hit your 5-hour limit · resets 1:10am (Asia/Calcutta)",
+      new Date("2026-12-01T12:00:00.000Z"),
+    );
+    expect(result.errorCode).toBe("provider_quota");
+    expect(result.errorFamily).toBe("provider_quota");
+    expect(result.retryNotBefore).toBe("2026-12-01T19:40:00.000Z");
+    expect(result.resultJson?.providerQuotaRetryNotBefore).toBe("2026-12-01T19:40:00.000Z");
+    expect(result.errorMessage).toContain("Claude usage limit reached");
+    expect(result.errorMessage).toContain("2026-12-01T19:40:00.000Z");
+    expect(result.errorMessage).toContain("You've hit your 5-hour limit");
+  });
+
+  it("classifies a usage-limit refusal with no reset time as provider quota and says so (AGE-448)", async () => {
+    const result = await executeClaudeUsageLimitRefusal(
+      "You've hit your org's monthly spend limit",
+      new Date("2026-12-01T12:00:00.000Z"),
+    );
+    expect(result.errorCode).toBe("provider_quota");
+    expect(result.errorFamily).toBe("provider_quota");
+    expect(result.retryNotBefore).toBeNull();
+    expect(result.errorMessage).toContain("Claude usage limit reached; no reset time given");
+    expect(result.errorMessage).toContain("You've hit your org's monthly spend limit");
+  });
+
   it("treats subtype=success results as successful even when the process exits nonzero", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-claude-execute-success-subtype-"));
     const workspace = path.join(root, "workspace");

@@ -22,10 +22,19 @@ const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
 
 const CLAUDE_TRANSIENT_UPSTREAM_RE =
   /(?:rate[-\s]?limit(?:ed)?|rate_limit_error|too\s+many\s+requests|\b429\b|overloaded(?:_error)?|server\s+overloaded|service\s+unavailable|\b503\b|\b529\b|high\s+demand|try\s+again\s+later|temporarily\s+unavailable|throttl(?:ed|ing)|throttlingexception|servicequotaexceededexception|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached)/i;
+// Up to five limit-name words between "your" and "limit" ("5-hour", "org's
+// monthly spend"): Claude's wording changes, so a list of known names would go
+// stale. Counting words keeps the "·" separators of a longer message out.
 const CLAUDE_PROVIDER_QUOTA_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w'’-]+\s+){0,5}limit\b|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
 const CLAUDE_MODEL_NOT_FOUND_RE =
   /(?:\b404\b[\s\S]{0,120})?(?:model[\s_-]*(?:not[\s_-]*found|does not exist|unknown|invalid)|unknown[\s_-]*model)/i;
+// A reset clause anywhere in a usage-limit refusal, as in the spend-limit
+// message "... · your 5-hour limit resets 3:40am (Asia/Calcutta)". Searched only
+// once the message is classified quota and CLAUDE_EXTRA_USAGE_RESET_RE found
+// nothing; its result feeds the same clock parser.
+const CLAUDE_QUOTA_RESET_CLAUSE_RE =
+  /\bresets?\s+(?:at\s+)?(\d{1,2}(?::\d{2})?\s*[ap]\.?\s*m\.?)\s*\(([^)]+)\)/i;
 const CLAUDE_EXTRA_USAGE_RESET_RE =
   /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
 
@@ -545,8 +554,30 @@ export function extractClaudeRetryNotBefore(
 ): Date | null {
   const haystack = buildClaudeTransientHaystack(input);
   const match = haystack.match(CLAUDE_EXTRA_USAGE_RESET_RE);
-  if (!match) return null;
-  return parseClaudeResetClockTime(match[1] ?? "", now, match[2]);
+  if (match) return parseClaudeResetClockTime(match[1] ?? "", now, match[2]);
+  if (!CLAUDE_PROVIDER_QUOTA_RE.test(haystack)) return null;
+  const clause = haystack.match(CLAUDE_QUOTA_RESET_CLAUSE_RE);
+  if (!clause) return null;
+  return parseClaudeResetClockTime(clause[1] ?? "", now, clause[2]);
+}
+
+/**
+ * The owner-facing error text for a run Claude refused on a usage limit: says
+ * it is a usage limit and when Paperclip retries (Claude's stated reset time,
+ * or "no reset time given"), then keeps Claude's own message, which recovery
+ * may still read a reset clock from. The prefix never puts "reset" or "try
+ * again at" before a clock, so recovery's reset reader only sees Claude's.
+ */
+export function describeClaudeUsageLimitFailure(
+  claudeMessage: string | null | undefined,
+  retryNotBefore: Date | string | null | undefined,
+): string {
+  const retryAt = retryNotBefore instanceof Date ? retryNotBefore.toISOString() : retryNotBefore || null;
+  const lead = retryAt
+    ? `Claude usage limit reached. Paperclip waits until ${retryAt} (Claude's stated reset time) before retrying.`
+    : "Claude usage limit reached; no reset time given. Paperclip waits its default recovery backoff before retrying.";
+  const original = claudeMessage?.trim();
+  return original ? `${lead}\nClaude said: ${original}` : lead;
 }
 
 export function isClaudeTransientUpstreamError(input: {
